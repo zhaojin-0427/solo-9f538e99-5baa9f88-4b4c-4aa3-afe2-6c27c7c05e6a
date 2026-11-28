@@ -100,7 +100,23 @@ def close_db(_exception=None) -> None:
 
 @contextmanager
 def write_tx(db: sqlite3.Connection):
+    """Serialize every state-changing request on one write lock.
+
+    All decision logic for a request must run *inside* this transaction and
+    read its inputs again after acquiring the lock: a value read before the
+    ``BEGIN IMMEDIATE`` can be stale by the time we write (e.g. another page
+    just reported a continuity result and advanced the order).  Planning is
+    fast enough (< 0.5 s at the supported sizes) to hold the lock.
+
+    ``TX_HOOK`` on the Flask config, when set, is invoked once the write lock
+    is held but before any statement of the protected section runs.  It is a
+    test seam used to make concurrent-request ordering deterministic; nothing
+    sets it in production.
+    """
     db.execute("BEGIN IMMEDIATE")
+    hook = current_app.config.get("TX_HOOK") if current_app else None
+    if hook is not None:
+        hook()
     try:
         yield
     except Exception:
@@ -784,41 +800,50 @@ def create_app(database_path: str | None = None, testing: bool = False) -> Flask
             flash(str(exc), "error")
             return redirect(next_url)
 
-        row = db.execute("SELECT * FROM sockets WHERE name = ?", (name,)).fetchone()
-        current_busy = bool(row and row["status"] == "busy")
         requested = (request.form.get("status") or "").strip().lower()
-        if requested in {"busy", "忙"}:
-            target_busy = True
-        elif requested in {"free", "空闲", "解忙"}:
-            target_busy = False
-        else:
-            target_busy = not current_busy
-        if target_busy == current_busy:
-            flash(f"插口 {name} 已经是{'忙' if target_busy else '空闲'}状态。", "info")
-            return redirect(next_url)
-
-        active = db.execute(
-            "SELECT * FROM orders WHERE status = 'active' ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-
-        if target_busy and active:
-            current = planner.find_node(
-                json.loads(active["plan_json"]), active["current_node"]
-            )
-            if current and current.get("type") == "test" and name in {
-                current["socket_a"],
-                current["socket_b"],
-            }:
-                flash(
-                    f"插口 {name} 位于在测试线单 #{active['id']} 的当前测试上，"
-                    "须先回报该次通断，才能标忙。",
-                    "error",
-                )
-                return redirect(next_url)
-
-        reason = f"插口 {name} 已标为{'忙' if target_busy else '空闲'}"
+        # Every decision below is made inside one write transaction and on
+        # rows re-read after the lock is acquired.  Otherwise a report landing
+        # concurrently could advance the order while this request still reasons
+        # about the old node / old plan, which is how a continuity result got
+        # booked against a different socket pair.
         try:
             with write_tx(db):
+                row = db.execute(
+                    "SELECT * FROM sockets WHERE name = ?", (name,)
+                ).fetchone()
+                current_busy = bool(row and row["status"] == "busy")
+                if requested in {"busy", "忙"}:
+                    target_busy = True
+                elif requested in {"free", "空闲", "解忙"}:
+                    target_busy = False
+                else:
+                    target_busy = not current_busy
+                if target_busy == current_busy:
+                    flash(
+                        f"插口 {name} 已经是{'忙' if target_busy else '空闲'}状态。",
+                        "info",
+                    )
+                    return redirect(next_url)
+
+                active = db.execute(
+                    "SELECT * FROM orders WHERE status = 'active' "
+                    "ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+
+                if target_busy and active:
+                    current = planner.find_node(
+                        json.loads(active["plan_json"]), active["current_node"]
+                    )
+                    if current and current.get("type") == "test" and name in {
+                        current["socket_a"],
+                        current["socket_b"],
+                    }:
+                        raise RollbackRequest(
+                            f"插口 {name} 位于在测试线单 #{active['id']} 的当前测试上，"
+                            "须先回报该次通断，才能标忙。"
+                        )
+
+                reason = f"插口 {name} 已标为{'忙' if target_busy else '空闲'}"
                 db.execute(
                     "INSERT INTO sockets(name, status, updated_at) VALUES (?, ?, ?) "
                     "ON CONFLICT(name) DO UPDATE SET status = excluded.status, "
@@ -826,6 +851,9 @@ def create_app(database_path: str | None = None, testing: bool = False) -> Flask
                     (name, "busy" if target_busy else "free", utcnow()),
                 )
                 if active:
+                    # Reads the just-updated socket table and the still-current
+                    # order row; on failure the socket change rolls back too, so
+                    # the original socket status and test progress are preserved.
                     ok, detail = replan_active_remaining(db, active, reason)
                     if not ok:
                         raise RollbackRequest(
@@ -834,11 +862,14 @@ def create_app(database_path: str | None = None, testing: bool = False) -> Flask
                         )
                     if target_busy:
                         flash(
-                            f"{reason}；在测单 #{active['id']} 的剩余方案已重排。",
+                            f"{reason}；在测单 #{active['id']} 的剩余方案已重排，"
+                            "已发出的当前测试保持不变。",
                             "info",
                         )
                 refresh_pending(db, reason)
         except RollbackRequest as exc:
+            # The whole transaction (including the socket status change) has
+            # rolled back: original socket state and test progress are intact.
             flash(exc.message, "error")
             return redirect(next_url)
         flash(
@@ -1030,20 +1061,10 @@ def create_app(database_path: str | None = None, testing: bool = False) -> Flask
     @app.post("/orders/<int:order_id>/report")
     def report_order(order_id: int):
         db = get_db()
-        order = get_order(db, order_id)
-        if order is None:
-            abort(404)
-        if order["status"] in {"completed", "voided"}:
-            flash(
-                f"试线单 #{order_id} 当前状态为{STATUS_LABELS.get(order['status'])}，"
-                "旧单回报不能推进任何状态。",
-                "error",
-            )
-            return redirect(url_for("order_detail", order_id=order_id))
-        if order["status"] != "active":
-            flash("只有已开测的试线单才能回报通断。", "error")
-            return redirect(url_for("order_detail", order_id=order_id))
-
+        # Input-only validation; every state/plan read happens inside the
+        # transaction below so a concurrent mark-busy can never make us book a
+        # result against a stale plan or advance onto a node that no longer
+        # exists in the effective plan.
         node_id = (request.form.get("node_id") or "").strip()
         try:
             outcome = normalize_outcome(request.form.get("outcome"))
@@ -1051,28 +1072,35 @@ def create_app(database_path: str | None = None, testing: bool = False) -> Flask
             flash(str(exc), "error")
             return redirect(url_for("order_detail", order_id=order_id))
 
-        if node_id != order["current_node"]:
-            flash(
-                "该回报的节点不是当前测试节点（重复回报或过期回报），"
-                "单状态未改变。",
-                "error",
-            )
-            return redirect(url_for("order_detail", order_id=order_id))
-
-        plan = json.loads(order["plan_json"])
-        current = planner.find_node(plan, node_id)
-        if current is None or current.get("type") != "test":
-            flash("当前节点不是可回报的测试节点，单状态未改变。", "error")
-            return redirect(url_for("order_detail", order_id=order_id))
-
-        child = current["yes"] if outcome == "connected" else current["no"]
         try:
             with write_tx(db):
-                refreshed = get_order(db, order_id)
-                if refreshed["status"] != "active":
-                    raise ValidationError("试线单状态已变化，回报未采用。")
-                if refreshed["current_node"] != node_id:
-                    raise ValidationError("该节点已回报过，重复回报未采用。")
+                order = get_order(db, order_id)
+                if order is None:
+                    abort(404)
+                if order["status"] in {"completed", "voided"}:
+                    raise RollbackRequest(
+                        f"试线单 #{order_id} 当前状态为"
+                        f"{STATUS_LABELS.get(order['status'])}，"
+                        "旧单回报不能推进任何状态。"
+                    )
+                if order["status"] != "active":
+                    raise RollbackRequest("只有已开测的试线单才能回报通断。")
+                if node_id != order["current_node"]:
+                    raise RollbackRequest(
+                        "该回报的节点不是当前测试节点（重复回报或过期回报），"
+                        "单状态未改变。"
+                    )
+
+                # Plan re-read inside the lock: this is the plan currently in
+                # effect, including any replan committed by a mark-busy page.
+                plan = json.loads(order["plan_json"])
+                current = planner.find_node(plan, node_id)
+                if current is None or current.get("type") != "test":
+                    raise RollbackRequest(
+                        "当前节点不是可回报的测试节点，单状态未改变。"
+                    )
+
+                child = current["yes"] if outcome == "connected" else current["no"]
                 db.execute(
                     "INSERT INTO order_reports(order_id, node_id, step_index, "
                     "test_label, socket_a, socket_b, outcome, seconds, plugs, "
@@ -1090,8 +1118,8 @@ def create_app(database_path: str | None = None, testing: bool = False) -> Flask
                         utcnow(),
                     ),
                 )
-                actual_seconds = refreshed["actual_seconds"] + current["seconds"]
-                actual_plugs = refreshed["actual_plugs"] + current["plugs"]
+                actual_seconds = order["actual_seconds"] + current["seconds"]
+                actual_plugs = order["actual_plugs"] + current["plugs"]
                 if child.get("type") == "test":
                     db.execute(
                         "UPDATE orders SET actual_seconds = ?, actual_plugs = ?, "
@@ -1149,8 +1177,13 @@ def create_app(database_path: str | None = None, testing: bool = False) -> Flask
                         f"{actual_seconds} 秒、{actual_plugs} 次拔插。"
                     )
                     category = "success"
-        except (ValidationError, sqlite3.IntegrityError) as exc:
-            flash(f"回报未采用：{exc}", "error")
+        except RollbackRequest as exc:
+            flash(exc.message, "error")
+            return redirect(url_for("order_detail", order_id=order_id))
+        except sqlite3.IntegrityError:
+            # Defense in depth for a duplicate (order_id, node_id) report: the
+            # current-node check above normally catches this first.
+            flash("该节点已有回报，重复回报未采用。", "error")
             return redirect(url_for("order_detail", order_id=order_id))
         flash(message, category)
         return redirect(url_for("order_detail", order_id=order_id))
