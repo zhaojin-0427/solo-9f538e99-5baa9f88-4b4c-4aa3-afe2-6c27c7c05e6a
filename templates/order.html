@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% block title %}试线单 #{{ view.order.id }} · 舞台试线台{% endblock %}
+{% block content %}
+
+{% set order = view.order %}
+<section class="card order-head">
+  <div class="row spread">
+    <h2>试线单 #{{ order.id }}
+      <span class="badge {{ order.status }}">{{ view.status_label }}</span>
+    </h2>
+    <a href="{{ url_for('index') }}">← 返回总览</a>
+  </div>
+
+  <dl class="metrics">
+    <div><dt>方案最坏用量</dt><dd>{{ order.planned_seconds }} 秒 / {{ order.planned_plugs }} 次</dd></div>
+    <div><dt>实际用量</dt><dd>{{ order.actual_seconds }} 秒 / {{ order.actual_plugs }} 次</dd></div>
+    <div><dt>候选出口</dt><dd>{{ view.leaf_count }} 个</dd></div>
+    <div><dt>建单时间</dt><dd>{{ format_time(order.created_at) }}</dd></div>
+    <div><dt>开测时间</dt><dd>{{ format_time(order.started_at) }}</dd></div>
+    <div><dt>结束时间</dt><dd>{{ format_time(order.finished_at) }}</dd></div>
+  </dl>
+
+  {% if order.status == 'completed' %}
+    <div class="result">
+      <h3>已查清：表 #{{ order.identified_table_id }}{% if order.identified_table_label %}「{{ order.identified_table_label }}」{% endif %}</h3>
+      <p>两项用量：<strong>{{ order.actual_seconds }} 秒</strong>、<strong>{{ order.actual_plugs }} 次拔插</strong>。</p>
+    </div>
+  {% elif order.status == 'voided' %}
+    <div class="result void">
+      <h3>本单已作废，不扣账</h3>
+      <p class="pre">{{ order.void_reason }}</p>
+    </div>
+  {% elif order.status == 'pending' %}
+    <div class="row">
+      <form method="post" action="{{ url_for('start_order', order_id=order.id) }}">
+        <button type="submit" class="primary">开测（按单扣账）</button>
+      </form>
+      <form method="post" action="{{ url_for('void_order', order_id=order.id) }}"
+            onsubmit="return confirm('作废这张待测单？作废不扣账。');">
+        <button type="submit" class="ghost">作废</button>
+      </form>
+    </div>
+    <p class="hint">待测单不扣账。开测时会按当前空闲插口与余量复核；做不到会作废并说明原因。</p>
+  {% endif %}
+</section>
+
+{% if order.status == 'active' and view.current %}
+<section class="card current-test">
+  <h2>当前测试</h2>
+  <p class="big-test">{{ view.current.socket_a }} ↔ {{ view.current.socket_b }}</p>
+  <p class="muted">
+    {% if view.current.label %}测法：{{ view.current.label }} · {% endif %}
+    每次 {{ view.current.seconds }} 秒 / {{ view.current.plugs }} 次拔插
+  </p>
+  <form method="post" action="{{ url_for('report_order', order_id=order.id) }}" class="row">
+    <input type="hidden" name="node_id" value="{{ view.current.node_id }}">
+    <button type="submit" name="outcome" value="connected" class="primary">回报：通</button>
+    <button type="submit" name="outcome" value="open" class="danger">回报：断</button>
+  </form>
+  <p class="hint">只有当前节点可以回报；重复回报或旧单回报不会推进状态。重启服务后仍可继续回报。</p>
+</section>
+{% endif %}
+
+{% if order.status == 'active' %}
+<section class="card">
+  <h2>在测期间插口状态</h2>
+  <div class="socket-list">
+    {% for socket in sockets %}
+      <form method="post" action="{{ url_for('toggle_socket') }}" class="socket-chip {{ 'busy' if socket.busy else 'free' }}">
+        <input type="hidden" name="name" value="{{ socket.name }}">
+        <input type="hidden" name="status" value="{{ 'free' if socket.busy else 'busy' }}">
+        <input type="hidden" name="next" value="{{ url_for('order_detail', order_id=order.id) }}">
+        <span>{{ socket.name }}</span>
+        <span class="badge {{ 'busy' if socket.busy else 'free' }}">{{ '忙' if socket.busy else '空闲' }}</span>
+        <button type="submit" class="tiny">{{ '解忙' if socket.busy else '标忙' }}</button>
+      </form>
+    {% endfor %}
+  </div>
+  <p class="hint">当前测试上的插口须先回报通断才能标忙；其余插口标忙后若剩余方案无法在上限内重排，会被拒绝。</p>
+</section>
+{% endif %}
+
+<section class="card">
+  <h2>决策树 / 已走路径</h2>
+  <ul class="plan">
+    {% for line in view.plan_lines %}
+      <li>{{ line }}</li>
+    {% endfor %}
+  </ul>
+</section>
+
+<section class="card">
+  <h2>通断回报记录</h2>
+  {% if view.reports %}
+    <table class="data">
+      <thead><tr><th>步骤</th><th>节点</th><th>两端</th><th>结果</th><th>秒</th><th>拔插</th><th>时间</th></tr></thead>
+      <tbody>
+      {% for report in view.reports %}
+        <tr>
+          <td>{{ report.step_index }}</td>
+          <td><code>{{ report.node_id }}</code></td>
+          <td>{{ report.socket_a }} ↔ {{ report.socket_b }}</td>
+          <td><span class="badge {{ 'free' if report.outcome == 'connected' else 'busy' }}">{{ '通' if report.outcome == 'connected' else '断' }}</span></td>
+          <td>{{ report.seconds }}</td>
+          <td>{{ report.plugs }}</td>
+          <td>{{ format_time(report.reported_at) }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="muted">还没有回报。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>单据事件</h2>
+  <ul class="events">
+    {% for event in view.events %}
+      <li><span class="muted">{{ format_time(event.created_at) }}</span>
+        <strong>{{ event.event }}</strong> {{ event.detail }}</li>
+    {% endfor %}
+  </ul>
+</section>
+
+{% endblock %}

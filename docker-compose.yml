@@ -1,0 +1,16 @@
+services:
+  stage-patch:
+    build: .
+    image: stage-patch:local
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_PATH: /data/app.db
+      SECRET_KEY: change-me-for-the-tour
+      PORT: "8000"
+    volumes:
+      - patch-data:/data
+    restart: unless-stopped
+
+volumes:
+  patch-data:

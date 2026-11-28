@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}舞台试线台{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <a href="{{ url_for('index') }}">舞台试线台</a>
+      <span class="sub">巡演换场 · 舞台 ↔ 调音台</span>
+    </div>
+    <nav>
+      <a href="{{ url_for('index') }}">总览</a>
+      <a href="{{ url_for('api_state') }}">状态 JSON</a>
+    </nav>
+  </header>
+
+  <main class="wrap">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        <section class="flashes">
+          {% for category, message in messages %}
+            <div class="flash {{ category }}">{{ message }}</div>
+          {% endfor %}
+        </section>
+      {% endif %}
+    {% endwith %}
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="foot">
+    试线进度保存在 SQLite；待测单不扣账，开测才按单预留，查清后按实际回报结算。
+  </footer>
+</body>
+</html>

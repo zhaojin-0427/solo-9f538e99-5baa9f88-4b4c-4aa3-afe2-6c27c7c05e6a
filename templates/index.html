@@ -1,0 +1,216 @@
+{% extends "base.html" %}
+{% block title %}总览 · 舞台试线台{% endblock %}
+{% block content %}
+
+<section class="grid two">
+  <div class="card">
+    <h2>两项总预算</h2>
+    <form method="post" action="{{ url_for('update_settings') }}" class="inline">
+      <label>总秒数
+        <input type="number" name="total_seconds" min="0" step="1"
+               value="{{ snapshot.total_seconds }}" required>
+      </label>
+      <label>总拔插次数
+        <input type="number" name="total_plugs" min="0" step="1"
+               value="{{ snapshot.total_plugs }}" required>
+      </label>
+      <button type="submit">保存预算</button>
+    </form>
+    <dl class="metrics">
+      <div><dt>已用（已查清实际）</dt><dd>{{ snapshot.completed_seconds }} 秒 / {{ snapshot.completed_plugs }} 次</dd></div>
+      <div><dt>在测预留</dt><dd>{{ snapshot.reserved_seconds }} 秒 / {{ snapshot.reserved_plugs }} 次</dd></div>
+      <div class="strong"><dt>当前余量</dt><dd>{{ snapshot.remaining_seconds }} 秒 / {{ snapshot.remaining_plugs }} 次</dd></div>
+    </dl>
+    <p class="hint">待测单不扣账；只有开测才会按方案最坏用量预留，查清后改为实际用量。</p>
+  </div>
+
+  <div class="card">
+    <h2>本轮试线单</h2>
+    {% if unfinished %}
+      {% set o = unfinished %}
+      <p>
+        <a class="order-link" href="{{ url_for('order_detail', order_id=o.id) }}">试线单 #{{ o.id }}</a>
+        <span class="badge {{ o.status }}">{{ status_labels[o.status] }}</span>
+      </p>
+      <dl class="metrics">
+        <div><dt>方案最坏用量</dt><dd>{{ o.planned_seconds }} 秒 / {{ o.planned_plugs }} 次</dd></div>
+        <div><dt>已回报用量</dt><dd>{{ o.actual_seconds }} 秒 / {{ o.actual_plugs }} 次</dd></div>
+        {% if o.status == 'active' and order_view.current %}
+        <div class="strong"><dt>当前测试</dt>
+          <dd>{{ order_view.current.socket_a }} ↔ {{ order_view.current.socket_b }}</dd></div>
+        {% endif %}
+      </dl>
+      {% if o.status == 'active' %}
+        <p><a class="button" href="{{ url_for('order_detail', order_id=o.id) }}">去回报通断</a></p>
+      {% else %}
+        <div class="row">
+          <form method="post" action="{{ url_for('start_order', order_id=o.id) }}">
+            <button type="submit" class="primary">开测（按单扣账）</button>
+          </form>
+          <form method="post" action="{{ url_for('void_order', order_id=o.id) }}"
+                onsubmit="return confirm('作废这张待测单？作废不扣账。');">
+            <button type="submit" class="ghost">作废</button>
+          </form>
+        </div>
+        <p class="hint">开测前会按当前空闲插口与余量复核；做不到会作废并说明原因，不扣账。</p>
+      {% endif %}
+    {% else %}
+      <p class="muted">当前没有未结束的试线单。同一轮只会保留一张。</p>
+      <form method="post" action="{{ url_for('create_order') }}">
+        <button type="submit" class="primary">发试线单</button>
+      </form>
+      <p class="hint">发单时按当前空闲插口选取测法，逐条结果都必须能在两项余量内查清接法。</p>
+    {% endif %}
+  </div>
+</section>
+
+<section class="grid two">
+  <div class="card">
+    <h2>候选接线表 <small>{{ tables|length }} / {{ max_tables }}</small></h2>
+    <form method="post" action="{{ url_for('add_table') }}" class="stack">
+      <label>说明（可选）
+        <input type="text" name="label" maxlength="80" placeholder="例如：主扩 24 路 / 备用表">
+      </label>
+      <label>接线（每行一对，用 = 或 ↔ 分隔）
+        <textarea name="pairs" rows="4" required
+          placeholder="STAGE-1 = CONSOLE-1&#10;STAGE-2 = CONSOLE-2"></textarea>
+      </label>
+      <button type="submit">录入候选表</button>
+    </form>
+    {% if tables %}
+      <table class="data">
+        <thead><tr><th>#</th><th>说明</th><th>接法</th><th></th></tr></thead>
+        <tbody>
+        {% for table in tables %}
+          <tr>
+            <td>{{ table.id }}</td>
+            <td>{{ table.label or '—' }}</td>
+            <td class="pairs">
+              {% for pair in table.pairs %}
+                <span class="pair">{{ pair|list|sort|join(' ↔ ') }}</span>
+              {% endfor %}
+            </td>
+            <td>
+              <form method="post" action="{{ url_for('delete_table', table_id=table.id) }}">
+                <button type="submit" class="tiny ghost">删除</button>
+              </form>
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h2>通断测法 <small>{{ methods|length }} / {{ max_methods }}</small></h2>
+    <form method="post" action="{{ url_for('add_method') }}" class="stack">
+      <div class="row">
+        <label>插口 A
+          <input type="text" name="socket_a" maxlength="40" required placeholder="舞台 1">
+        </label>
+        <label>插口 B
+          <input type="text" name="socket_b" maxlength="40" required placeholder="调音台 1">
+        </label>
+      </div>
+      <div class="row">
+        <label>预计秒数
+          <input type="number" name="seconds" min="0" step="1" required>
+        </label>
+        <label>拔插次数
+          <input type="number" name="plugs" min="0" step="1" required>
+        </label>
+      </div>
+      <label>说明（可选）
+        <input type="text" name="label" maxlength="80" placeholder="例如：备用跳线">
+      </label>
+      <button type="submit">录入测法</button>
+    </form>
+    {% if methods %}
+      <table class="data">
+        <thead><tr><th>#</th><th>两端</th><th>秒</th><th>拔插</th><th>插口状态</th><th></th></tr></thead>
+        <tbody>
+        {% for method in methods %}
+          <tr>
+            <td>{{ method.id }}</td>
+            <td>
+              {{ method.socket_a }} ↔ {{ method.socket_b }}
+              {% if method.label %}<span class="muted">（{{ method.label }}）</span>{% endif %}
+            </td>
+            <td>{{ method.seconds }}</td>
+            <td>{{ method.plugs }}</td>
+            <td>
+              {% if method.socket_a in busy or method.socket_b in busy %}
+                <span class="badge busy">含忙插口</span>
+              {% else %}
+                <span class="badge free">可用</span>
+              {% endif %}
+            </td>
+            <td>
+              <form method="post" action="{{ url_for('delete_method', method_id=method.id) }}">
+                <button type="submit" class="tiny ghost">删除</button>
+              </form>
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
+    <p class="hint">共有 {{ free_method_count }} 项测法可用于当前空闲插口。</p>
+  </div>
+</section>
+
+<section class="card">
+  <h2>插口状态</h2>
+  {% if sockets %}
+    <div class="socket-list">
+      {% for socket in sockets %}
+        <form method="post" action="{{ url_for('toggle_socket') }}" class="socket-chip {{ 'busy' if socket.busy else 'free' }}">
+          <input type="hidden" name="name" value="{{ socket.name }}">
+          <input type="hidden" name="status" value="{{ 'free' if socket.busy else 'busy' }}">
+          <span>{{ socket.name }}</span>
+          <span class="badge {{ 'busy' if socket.busy else 'free' }}">{{ '忙' if socket.busy else '空闲' }}</span>
+          <button type="submit" class="tiny">{{ '解忙' if socket.busy else '标忙' }}</button>
+        </form>
+      {% endfor %}
+    </div>
+    <p class="hint">标忙/解忙后：待测单会复核，仍能保证查清就保留，否则作废且不扣账；在测单当前测试上的插口须先回报才能标忙。</p>
+  {% else %}
+    <p class="muted">还没有插口。录入接线表或测法后会自动出现。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>历史试线单</h2>
+  {% if orders %}
+    <table class="data">
+      <thead>
+        <tr><th>#</th><th>状态</th><th>方案最坏</th><th>实际用量</th><th>查清表号</th><th>时间</th><th></th></tr>
+      </thead>
+      <tbody>
+      {% for order in orders %}
+        <tr>
+          <td>{{ order.id }}</td>
+          <td><span class="badge {{ order.status }}">{{ status_labels[order.status] }}</span></td>
+          <td>{{ order.planned_seconds }} 秒 / {{ order.planned_plugs }} 次</td>
+          <td>{{ order.actual_seconds }} 秒 / {{ order.actual_plugs }} 次</td>
+          <td>
+            {% if order.identified_table_id %}
+              表 #{{ order.identified_table_id }}{% if order.identified_table_label %}「{{ order.identified_table_label }}」{% endif %}
+            {% else %}—{% endif %}
+          </td>
+          <td>{{ format_time(order.created_at) }}</td>
+          <td><a href="{{ url_for('order_detail', order_id=order.id) }}">查看</a></td>
+        </tr>
+        {% if order.void_reason %}
+          <tr class="subrow"><td></td><td colspan="6">作废原因：{{ order.void_reason }}</td></tr>
+        {% endif %}
+      {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="muted">还没有试线单。</p>
+  {% endif %}
+</section>
+
+{% endblock %}
